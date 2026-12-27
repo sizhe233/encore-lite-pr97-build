@@ -1,0 +1,443 @@
+name: Build Encore Lite PR97 (iOS 17 Rootless)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PR97_REPO: 0xkuj/Encore-Lite
+  PR97_SHA: 9822e3b9f4bf12a1773c6f4532b502e4f0f46f47
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  PYTHONUTF8: 1
+
+jobs:
+  exports:
+    runs-on: macos-26
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { version: '17.0', build: 21A329, file: 'iPhone14,4_17.0_21A329_Restore.ipsw', path: '2023FallFCS/fullrestores/042-49425/B01AA143-8F56-4227-B220-2866C44FECC8' }
+          - { version: '17.1', build: 21B101, file: 'iPhone14,4_17.1.2_21B101_Restore.ipsw', path: '2023FallFCS/fullrestores/052-09618/C33D9190-5E7D-470C-ACEE-A740DBDD3DC6' }
+          - { version: '17.2', build: 21C62, file: 'iPhone14,4_17.2_21C62_Restore.ipsw', path: '2023FallFCS/fullrestores/042-36595/32BFE2E4-CE7B-48EC-8ABC-2A3B7BB5C119' }
+          - { version: '17.3', build: 21D50, file: 'iPhone14,4_17.3_21D50_Restore.ipsw', path: '2024WinterFCS/fullrestores/042-81094/C8A89460-67A8-45E9-96D6-4B08B21C976B' }
+          - { version: '18.6', build: 22G86, file: 'iPhone14,4_18.6_22G86_Restore.ipsw', path: '2025SummerFCS/fullrestores/082-99707/079C0720-F656-426A-A384-C6F3262A1324' }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.PR97_REPO }}
+          ref: ${{ env.PR97_SHA }}
+          persist-credentials: false
+
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q numpy & numpy=$!
+          brew install -q ipsw & ipsw=$!
+          wait $numpy; wait $ipsw
+          ipsw version
+
+      - name: Extract dyld shared cache from Apple IPSW
+        env:
+          URL: https://updates.cdn-apple.com/${{ matrix.path }}/${{ matrix.file }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/fw"
+          ipsw --no-color extract --dyld --dyld-arch arm64e --remote "$URL" -o "$RUNNER_TEMP/fw"
+          find "$RUNNER_TEMP/fw" -name 'dyld_shared_cache_arm64e' -print
+          find "$RUNNER_TEMP/fw" -path '*${{ matrix.build }}*' -name 'dyld_shared_cache_arm64e' | grep -q .
+
+      - name: Extract exported symbol lists
+        run: |
+          set -euo pipefail
+          cache="$(find "$RUNNER_TEMP/fw" -name dyld_shared_cache_arm64e | head -n 1)"
+          "$RUNNER_TEMP/venv/bin/python" - "$cache" "$PWD/out" <<'PY'
+          import lzma, sys, tempfile
+          from pathlib import Path
+
+          cache = Path(sys.argv[1])
+          out = Path(sys.argv[2])
+          out.mkdir(parents=True, exist_ok=True)
+          sys.path[:0] = ['tweak/ios17', 'scripts']
+          import build_ios16_tbds as stubs
+          import reference
+
+          with tempfile.TemporaryDirectory() as tmp:
+              tbds = Path(tmp) / 'tbds'
+              stubs.OUT, stubs.wanted = tbds, reference.public
+              sys.argv = ['x', '--cache', str(cache)]
+              stubs.main()
+              have = reference.every(tbds.glob('*.tbd'))
+              assert len(have) > 1_000_000 and '_OBJC_CLASS_$_UIView' in have, 'incomplete symbol list'
+              (out / 'have.txt.xz').write_bytes(lzma.compress('\n'.join(sorted(have)).encode(), preset=3))
+              (out / 'libswiftDarwin.dylib.tbd.xz').write_bytes(lzma.compress((tbds / 'libswiftDarwin.dylib.tbd').read_bytes()))
+              print('exported symbols:', len(have))
+          PY
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ref-${{ matrix.version }}
+          path: out
+          retention-days: 3
+          if-no-files-found: error
+
+  build:
+    needs: exports
+    runs-on: xcode-27
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.PR97_REPO }}
+          ref: ${{ env.PR97_SHA }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ref-*
+          path: refs
+
+      - name: Install build dependencies and Swift sources
+        run: |
+          set -euo pipefail
+          mkdir -p logs
+          xcrun swiftc --version | tee logs/versions.txt
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q numpy & numpy=$!
+          brew install -q ldid-procursus & ldid=$!
+          bash scripts/modern/swiftrt/fetch_sources.sh & swift=$!
+          wait $numpy; wait $ldid; wait $swift
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+
+      - name: Prepare reference symbol tables and SDK list
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import lzma, subprocess, sys
+          from pathlib import Path
+
+          sys.path[:0] = ['tweak/ios17', 'scripts']
+          import reference
+
+          for v in ('17.0', '17.1', '17.2', '17.3', '18.6'):
+              src = Path('refs') / ('ref-' + v)
+              dst = Path('build/ios17/ref') / v
+              (dst / 'tbds').mkdir(parents=True, exist_ok=True)
+              have = lzma.decompress((src / 'have.txt.xz').read_bytes())
+              darwin = lzma.decompress((src / 'libswiftDarwin.dylib.tbd.xz').read_bytes())
+              (dst / 'have.txt').write_bytes(have)
+              (dst / 'tbds/libswiftDarwin.dylib.tbd').write_bytes(darwin)
+              print(v, len(have.splitlines()), 'symbols')
+
+          sdk = Path(subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip())
+          names = reference.every(p for d in ('System/Library/Frameworks', 'System/Library/SubFrameworks', 'usr/lib') for p in (sdk / d).rglob('*.tbd'))
+          Path('build/ios17/sdk.txt').write_text('\n'.join(sorted(names)))
+          print('SDK', sdk.name, len(names), 'symbols')
+          PY
+
+      - name: Build iOS 17 compatibility libraries (17.0 - 17.3)
+        run: |
+          set -euo pipefail
+          cat > extra-wanted.txt <<'EOF'
+          _OBJC_CLASS_$_ASWebAuthenticationSessionCallback
+          _OBJC_METACLASS_$_ASWebAuthenticationSessionCallback
+          EOF
+          for v in 17.0 17.1 17.2 17.3; do
+            echo "=== Building compat library for iOS $v ==="
+            python3 tweak/ios17/build_compat.py "$v" "$PWD/extra-wanted.txt" 2>&1 | tee "logs/compat-$v.txt"
+          done
+
+      - name: Compile PR97 binaries and package rootless .deb
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, io, lzma, plistlib, shutil, subprocess, tarfile
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+
+          ROOT = Path.cwd()
+          OUT = ROOT / 'build/pr97-ios17'
+          WORK = OUT / 'work'
+          shutil.rmtree(OUT, ignore_errors=True)
+          WORK.mkdir(parents=True)
+
+          SDK = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+          TIME = 1797984000
+          PREFIX = '/var/jb'
+          JB = 'var/jb/'
+          TWEAKS = 'Library/MobileSubstrate/DynamicLibraries/'
+          SYSTEMS17 = ('17.0', '17.1', '17.2', '17.3')
+
+          def run(*cmd):
+              r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True)
+              if r.returncode:
+                  raise SystemExit(f"FAILED: {' '.join(map(str, cmd))}\n{r.stderr[-4000:]}")
+
+          def build_patcher():
+              objs = []
+              for name in ('metallib.cpp', 'fixups.cpp', 'rewrite.cpp', 'exports.cpp', 'ipa.cpp', 'main.mm'):
+                  src = ROOT / 'tweak/patcher' / name
+                  obj = WORK / (src.stem + '.o')
+                  flags = ['-target', 'arm64-apple-ios16.0', '-isysroot', SDK, '-O2', '-std=c++17', '-DENCORE_JAILBREAK=1', '-w']
+                  if src.suffix == '.mm':
+                      flags.append('-fobjc-arc')
+                  run('clang++', *flags, '-c', src, '-o', obj)
+                  objs.append(obj)
+              out = WORK / 'encore-patch'
+              run('clang++', '-target', 'arm64-apple-ios16.0', '-isysroot', SDK, '-O2', *objs, '-framework', 'Foundation', '-lz', '-o', out)
+              run('strip', '-x', out)
+              run('ldid', f"-S{ROOT / 'tweak/patcher/entitlements.plist'}", out)
+              return out
+
+          def build_decrypt():
+              src_dir = ROOT / 'third_party/ipadecrypt-helper'
+              out = WORK / 'decrypt'
+              run('clang', '-target', 'arm64-apple-ios16.0', '-isysroot', SDK, '-O2', '-mcpu=apple-a9',
+                  '-Wno-deprecated-declarations', '-Wno-unused-function', *sorted(src_dir.glob('*.c')), '-lz', '-o', out)
+              run('strip', '-x', out)
+              run('ldid', f"-S{src_dir / 'entitlements.plist'}", out)
+              return out
+
+          def build_tweak(src, name):
+              parts = []
+              for arch, cpu in (('arm64', 'apple-a9'), ('arm64e', 'apple-a12')):
+                  part = WORK / f"{name}.{arch}.dylib"
+                  run('clang', '-target', f'{arch}-apple-ios16.0', '-isysroot', SDK, '-O2', f'-mcpu={cpu}',
+                      '-fobjc-arc', '-Wall', '-Werror', '-Wno-missing-field-initializers', '-dynamiclib',
+                      '-install_name', f'{PREFIX}/{TWEAKS}{name}.dylib',
+                      src, '-framework', 'Foundation', '-lz', '-o', part)
+                  run('strip', '-x', part)
+                  parts.append(part)
+              out = WORK / f'{name}.dylib'
+              run('lipo', '-create', *parts, '-output', out)
+              run('ldid', '-S', out)
+              return out
+
+          def build_app():
+              src = ROOT / 'tweak/app'
+              app = WORK / 'EncoreLite.app'
+              app.mkdir(parents=True)
+              run('clang', '-target', 'arm64-apple-ios16.0', '-isysroot', SDK, '-O2', '-mcpu=apple-a9',
+                  '-fobjc-arc', '-Wall',
+                  src / 'EncoreLite.m', src / 'DecryptDay.m', src / 'Install.m',
+                  '-framework', 'UIKit', '-framework', 'Foundation', '-framework', 'CoreGraphics',
+                  '-framework', 'UserNotifications', '-framework', 'WebKit', '-lz',
+                  '-o', app / 'EncoreLite')
+              run('strip', '-x', app / 'EncoreLite')
+              info = plistlib.loads((src / 'Info.plist').read_bytes())
+              info.pop('CFBundleURLTypes', None)
+              (app / 'Info.plist').write_bytes(plistlib.dumps(info))
+              for icon in ('AppIcon60x60@2x.png', 'AppIcon60x60@3x.png', 'mark@2x.png', 'mark@3x.png'):
+                  shutil.copy(src / 'icons' / icon, app / icon)
+              for table in sorted(src.glob('*.lproj/Localizable.strings')):
+                  (app / table.parent.name).mkdir(exist_ok=True)
+                  run('plutil', '-convert', 'binary1', '-o', app / table.parent.name / table.name, table)
+              rights = plistlib.loads((src / 'entitlements.plist').read_bytes())
+              rights.pop('com.apple.private.mobileinstall.allowedSPI', None)
+              mach_key = 'com.apple.security.exception.mach-lookup.global-name'
+              rights[mach_key] = [n for n in rights[mach_key] if n not in ('com.apple.mobile.installd', 'com.apple.lsd.modifydb')]
+              ent_path = WORK / 'app-entitlements.plist'
+              ent_path.write_bytes(plistlib.dumps(rights))
+              if subprocess.run(['ldid', '-Cadhoc', f'-S{ent_path}', str(app / 'EncoreLite')], capture_output=True).returncode != 0:
+                  run('ldid', f'-S{ent_path}', app / 'EncoreLite')
+              return app
+
+          with ThreadPoolExecutor() as pool:
+              f_patcher = pool.submit(build_patcher)
+              f_decrypt = pool.submit(build_decrypt)
+              f_installer = pool.submit(build_tweak, ROOT / 'tweak/installer/EncoreInstaller.m', 'EncoreInstaller')
+              f_launch = pool.submit(build_tweak, ROOT / 'tweak/launch/EncoreLaunch.m', 'EncoreLaunch')
+              f_app = pool.submit(build_app)
+              patcher, decrypt, installer, launch, app = (
+                  f_patcher.result(), f_decrypt.result(), f_installer.result(), f_launch.result(), f_app.result()
+              )
+
+          inst_plist = WORK / 'EncoreInstaller.plist'
+          rules = plistlib.loads((ROOT / 'tweak/installer/EncoreInstaller.plist').read_bytes())
+          for names in rules['Filter'].values():
+              if isinstance(names, list):
+                  for skip in ('com.apple.AppStore', 'AppStore', 'com.apple.TestFlight', 'TestFlight'):
+                      if skip in names:
+                          names.remove(skip)
+          inst_plist.write_bytes(plistlib.dumps(rules))
+
+          files = {
+              'usr/bin/encore-patch': (patcher.read_bytes(), 0o755),
+              'usr/libexec/encore-lite/decrypt': (decrypt.read_bytes(), 0o755),
+              TWEAKS + 'EncoreInstaller.dylib': (installer.read_bytes(), 0o755),
+              TWEAKS + 'EncoreInstaller.plist': (inst_plist.read_bytes(), 0o644),
+              TWEAKS + 'EncoreLaunch.dylib': (launch.read_bytes(), 0o755),
+              TWEAKS + 'EncoreLaunch.plist': ((ROOT / 'tweak/launch/EncoreLaunch.plist').read_bytes(), 0o644),
+              'usr/share/doc/encore-lite/LICENSE': ((ROOT / 'LICENSE').read_bytes(), 0o644),
+              'usr/share/doc/encore-lite/THIRD_PARTY_NOTICES.md': ((ROOT / 'THIRD_PARTY_NOTICES.md').read_bytes(), 0o644),
+              'usr/share/doc/encore-lite/ipadecrypt-LICENSE': ((ROOT / 'third_party/ipadecrypt-helper/LICENSE').read_bytes(), 0o644),
+          }
+          for p in sorted((ROOT / 'docs/licenses').iterdir()):
+              if p.is_file():
+                  files['usr/share/doc/encore-lite/' + p.name] = (p.read_bytes(), 0o644)
+
+          for p in sorted(app.rglob('*')):
+              if p.is_file():
+                  files['Applications/EncoreLite.app/' + str(p.relative_to(app))] = (
+                      p.read_bytes(), 0o755 if p.name == 'EncoreLite' else 0o644
+                  )
+
+          markers = (ROOT / 'shims/modern/show-jailbreak.txt').read_text().split()
+          for system in SYSTEMS17:
+              compat = ROOT / 'build/ios17/ref' / system / 'compat'
+              for name in ('EncoreApps16.dylib', 'libswift_errno.dylib', 'libswift_stdio.dylib', 'libswift_signal.dylib'):
+                  src = compat / name.replace('EncoreApps16', 'EncoreApps17')
+                  tmp = WORK / 'libs' / system / name
+                  tmp.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copy(src, tmp)
+                  subprocess.run(['codesign', '--remove-signature', tmp], capture_output=True)
+                  run('ldid', '-S', tmp)
+                  files[f'usr/lib/encore-lite/{system}/{name}'] = (tmp.read_bytes(), 0o755)
+              for p in sorted((compat / 'data').iterdir()):
+                  files[f'usr/share/encore-lite/{system}/{p.name}'] = (p.read_bytes(), 0o644)
+              for m in markers:
+                  files[f'usr/lib/encore-lite/{system}/encore27/show-jailbreak/{m}'] = (b'', 0o644)
+
+          files['Library/LaunchDaemons/dev.encore.patch.plist'] = (plistlib.dumps(dict(
+              Label='dev.encore.patch',
+              ProgramArguments=[PREFIX + '/usr/bin/encore-patch', 'auto'],
+              RunAtLoad=True,
+              UserName='root',
+              WatchPaths=['/var/containers/Bundle/Application', '/private/var/tmp/encore-choices'],
+              StartInterval=1800,
+              ProcessType='Interactive',
+              EnablePressuredExit=False,
+              StandardOutPath=PREFIX + '/var/log/encore-patch.log',
+              StandardErrorPath=PREFIX + '/var/log/encore-patch.log',
+              EnvironmentVariables={'PATH': '/usr/bin:/bin:/usr/sbin:/sbin'},
+          )), 0o644)
+
+          data = {JB + k: v for k, v in files.items()}
+          for name, (blob, _mode) in data.items():
+              assert b'/Users/' not in blob, f'local path leaked in {name}'
+
+          def archive(entries):
+              raw = io.BytesIO()
+              with tarfile.open(fileobj=raw, mode='w', format=tarfile.GNU_FORMAT) as tar:
+                  def add(name, content=None, mode=0o755):
+                      ti = tarfile.TarInfo('./' + name if name else './')
+                      ti.mtime, ti.uname, ti.gname, ti.mode = TIME, 'root', 'wheel', mode
+                      ti.type = tarfile.DIRTYPE if content is None else tarfile.REGTYPE
+                      ti.size = len(content or b'')
+                      tar.addfile(ti, io.BytesIO(content) if content is not None else None)
+                  for folder in sorted({'/'.join(n.split('/')[:i]) for n in entries for i in range(n.count('/') + 1)}):
+                      add(folder)
+                  for name, (content, mode) in sorted(entries.items()):
+                      add(name, content, mode)
+              return lzma.compress(raw.getvalue(), preset=9)
+
+          installed_kb = sum(len(b) for b, _ in data.values()) // 1024
+          control = (
+              "Package: dev.px86.encore-lite\n"
+              "Name: Encore Lite\n"
+              "Version: 0.5.0~pr97ios17\n"
+              "Architecture: iphoneos-arm64\n"
+              "Section: Tweaks\n"
+              "Maintainer: px86 <68357832+px86-dev@users.noreply.github.com>\n"
+              "Author: px86\n"
+              "Depends: firmware (>= 17.0), firmware (<< 17.4), ellekit (>= 1.2), ai.akemi.appsyncunified | xyz.cypwn.appsyncunified | net.angelxwind.appsyncunified | com.dao.appsyncunified, ldid, launchctl\n"
+              "Conflicts: dev.px86.encore-lite17\n"
+              "Replaces: dev.px86.encore-lite17\n"
+              "Description: Run App Store apps that need up to iOS 18 on iOS 17.0 to 17.3.1 (PR #97 rootless build).\n"
+              " Built from 0xkuj/Encore-Lite PR #97 (iOS 17.0-17.3.1 rootless only).\n"
+              " Will upgrade automatically when official 0.5.0 is released on repo.px86.dev.\n"
+              f"Installed-Size: {installed_kb}\n"
+          )
+
+          preinst = (
+              f"#!{PREFIX}/bin/sh\n"
+              f'PATH="{PREFIX}/usr/bin:{PREFIX}/bin:{PREFIX}/usr/sbin:{PREFIX}/sbin:$PATH"\n'
+              "release=$(uname -r) || release=\n"
+              'case "$release" in\n'
+              "23.[0-3].*) exit 0 ;;\n"
+              '"") echo "Encore Lite (iOS 17 build) could not determine kernel version." >&2 ;;\n'
+              '*) echo "Encore Lite (iOS 17 build) needs iOS 17.0 to 17.3.1 (Darwin 23.0-23.3). Detected Darwin $release." >&2 ;;\n'
+              "esac\n"
+              "exit 1\n"
+          )
+
+          postinst = (
+              f"#!{PREFIX}/bin/sh\n"
+              f'PATH="{PREFIX}/usr/bin:{PREFIX}/bin:{PREFIX}/usr/sbin:{PREFIX}/sbin:$PATH"\n'
+              '[ "$1" = configure ] || [ "$1" = triggered ] || exit 0\n'
+              f"mkdir -p {PREFIX}/var/log /var/root/Library/encore-lite\n"
+              "chmod 755 /var/root/Library/encore-lite\n"
+              "rm -f /var/root/Library/encore-lite/failures.plist\n"
+              "for name in installd appstored installcoordinationd com.apple.MobileInstallationHelperService; do\n"
+              '    killall -9 "$name" 2>/dev/null\n'
+              "done\n"
+              f'launchctl unload "{PREFIX}/Library/LaunchDaemons/dev.encore.patch.plist" 2>/dev/null\n'
+              f'launchctl load "{PREFIX}/Library/LaunchDaemons/dev.encore.patch.plist"\n'
+              f'uicache -p "{PREFIX}/Applications/EncoreLite.app" 2>/dev/null || uicache -a 2>/dev/null\n'
+              "encore-patch network || true\n"
+              'if [ -n "$CYDIA" ]; then\n'
+              "    set -- $CYDIA\n"
+              '    [ "$2" = 1 ] && echo finish:restart >&"$1"\n'
+              "fi\n"
+              "exit 0\n"
+          )
+
+          prerm = (
+              f"#!{PREFIX}/bin/sh\n"
+              f'PATH="{PREFIX}/usr/bin:{PREFIX}/bin:{PREFIX}/usr/sbin:{PREFIX}/sbin:$PATH"\n'
+              f'launchctl unload "{PREFIX}/Library/LaunchDaemons/dev.encore.patch.plist" 2>/dev/null\n'
+              'if [ "$1" = remove ] || [ "$1" = deconfigure ]; then\n'
+              f"    {PREFIX}/usr/bin/encore-patch restore-all\n"
+              "fi\n"
+              "exit 0\n"
+          )
+
+          postrm = (
+              f"#!{PREFIX}/bin/sh\n"
+              f'PATH="{PREFIX}/usr/bin:{PREFIX}/bin:{PREFIX}/usr/sbin:{PREFIX}/sbin:$PATH"\n'
+              'case "$1" in\n'
+              "remove)\n"
+              "    for name in installd appstored installcoordinationd com.apple.MobileInstallationHelperService; do\n"
+              '        killall -9 "$name" 2>/dev/null\n'
+              "    done\n"
+              "    rm -f /private/var/tmp/encore-update.*\n"
+              "    uicache -a 2>/dev/null ;;\n"
+              "purge)\n"
+              "    rm -rf /var/root/Library/encore-lite ;;\n"
+              "esac\n"
+              "exit 0\n"
+          )
+
+          md5sums = ''.join(f'{hashlib.md5(b).hexdigest()}  {n}\n' for n, (b, _) in sorted(data.items()))
+          meta = {
+              'control': (control.encode(), 0o644),
+              'md5sums': (md5sums.encode(), 0o644),
+              'preinst': (preinst.encode(), 0o755),
+              'postinst': (postinst.encode(), 0o755),
+              'prerm': (prerm.encode(), 0o755),
+              'postrm': (postrm.encode(), 0o755),
+          }
+
+          deb_path = OUT / 'dev.px86.encore-lite_0.5.0~pr97ios17_iphoneos-arm64.deb'
+          deb = b'!<arch>\n'
+          for name, blob in (('debian-binary', b'2.0\n'), ('control.tar.xz', archive(meta)), ('data.tar.xz', archive(data))):
+              deb += f'{name:<16}{TIME:<12}{0:<6}{0:<6}{"100644":<8}{len(blob):<10}`\n'.encode() + blob + b'\n' * (len(blob) % 2)
+          deb_path.write_bytes(deb)
+          print(f'Built {deb_path}: {len(data)} files, {len(deb) / 1e6:.2f} MB')
+          PY
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: encore-lite-0.5.0-pr97-ios17-rootless
+          path: |
+            logs
+            build/pr97-ios17/*.deb
+          retention-days: 7
+          if-no-files-found: warn
