@@ -1,0 +1,552 @@
+name: Build Encore Lite 0.6.5 Self-Built (iOS 17 Rootless + Hermes)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM_REPO: px86-dev/Encore-Lite
+  UPSTREAM_SHA: a2d14927b7fc2533a0df6acf0b16a5bcf4e7e9c0
+  UNICORN_TAG: 2.1.4
+  PKG_VERSION: 0.6.5+selfbuilt1
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  PYTHONUTF8: 1
+
+jobs:
+  exports:
+    runs-on: macos-26
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { version: '17.0', build: 21A329, file: 'iPhone14,4_17.0_21A329_Restore.ipsw', path: '2023FallFCS/fullrestores/042-49425/B01AA143-8F56-4227-B220-2866C44FECC8' }
+          - { version: '17.1', build: 21B101, file: 'iPhone14,4_17.1.2_21B101_Restore.ipsw', path: '2023FallFCS/fullrestores/052-09618/C33D9190-5E7D-470C-ACEE-A740DBDD3DC6' }
+          - { version: '17.2', build: 21C62, file: 'iPhone14,4_17.2_21C62_Restore.ipsw', path: '2023FallFCS/fullrestores/042-36595/32BFE2E4-CE7B-48EC-8ABC-2A3B7BB5C119' }
+          - { version: '17.3', build: 21D50, file: 'iPhone14,4_17.3_21D50_Restore.ipsw', path: '2024WinterFCS/fullrestores/042-81094/C8A89460-67A8-45E9-96D6-4B08B21C976B' }
+          - { version: '18.6', build: 22G86, file: 'iPhone14,4_18.6_22G86_Restore.ipsw', path: '2025SummerFCS/fullrestores/082-99707/079C0720-F656-426A-A384-C6F3262A1324' }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.UPSTREAM_SHA }}
+          persist-credentials: false
+
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q numpy & numpy=$!
+          brew install -q ipsw & ipsw=$!
+          wait $numpy; wait $ipsw
+          ipsw version
+
+      - name: Extract dyld shared cache from Apple IPSW
+        env:
+          URL: https://updates.cdn-apple.com/${{ matrix.path }}/${{ matrix.file }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/fw"
+          ipsw --no-color extract --dyld --dyld-arch arm64e --remote "$URL" -o "$RUNNER_TEMP/fw"
+          find "$RUNNER_TEMP/fw" -name 'dyld_shared_cache_arm64e' -print
+          find "$RUNNER_TEMP/fw" -path '*${{ matrix.build }}*' -name 'dyld_shared_cache_arm64e' | grep -q .
+
+      - name: Extract TBD stubs and exported symbol list
+        run: |
+          set -euo pipefail
+          cache="$(find "$RUNNER_TEMP/fw" -name dyld_shared_cache_arm64e | head -n 1)"
+          "$RUNNER_TEMP/venv/bin/python" - "$cache" "$RUNNER_TEMP/ref-out" <<'PY'
+          import sys
+          from pathlib import Path
+
+          cache = Path(sys.argv[1])
+          out = Path(sys.argv[2])
+          tbds = out / 'tbds'
+          tbds.mkdir(parents=True, exist_ok=True)
+          sys.path[:0] = ['tweak/ios17', 'scripts']
+          import build_ios16_tbds as stubs
+          import reference
+
+          stubs.OUT, stubs.wanted = tbds, reference.public
+          sys.argv = ['x', '--cache', str(cache)]
+          stubs.main()
+          images = sorted(stubs.dsc.Cache(str(cache)).by_path)
+          (tbds / '_cache_images.txt').write_text('\n'.join(images) + '\n')
+          have = reference.every(tbds.glob('*.tbd'))
+          assert len(have) > 1_000_000 and '_OBJC_CLASS_$_UIView' in have, 'incomplete symbol list'
+          (out / 'have.txt').write_text('\n'.join(sorted(have)))
+          print('images:', len(images), 'exported symbols:', len(have))
+          PY
+          mkdir -p "$PWD/out"
+          tar -cJf "$PWD/out/ref.tar.xz" -C "$RUNNER_TEMP/ref-out" tbds have.txt
+          ls -lh "$PWD/out/ref.tar.xz"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ref-${{ matrix.version }}
+          path: out/ref.tar.xz
+          retention-days: 3
+          if-no-files-found: error
+
+  hermes:
+    runs-on: xcode-27
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.UPSTREAM_SHA }}
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: third_party/hermes/go.mod
+          cache: false
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          brew install -q cmake ldid-procursus
+          go version
+          cmake --version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Build Unicorn 2.1.4 static library for iOS arm64 (with W^X patch)
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${UNICORN_TAG}" https://github.com/unicorn-engine/unicorn.git "$RUNNER_TEMP/unicorn"
+          git -C "$RUNNER_TEMP/unicorn" apply "$PWD/third_party/hermes/ENCORE_unicorn-wx.patch"
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          cmake -S "$RUNNER_TEMP/unicorn" -B "$RUNNER_TEMP/unicorn/build-ios" \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DUNICORN_ARCH=aarch64 \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DUNICORN_BUILD_TESTS=OFF \
+            -DCMAKE_C_FLAGS="-ffile-prefix-map=$RUNNER_TEMP/unicorn=/unicorn" \
+            -DCMAKE_OSX_SYSROOT="$SDK"
+          for f in "$RUNNER_TEMP/unicorn/build-ios/config-host.h" "$RUNNER_TEMP/unicorn/build-ios/config-host.mak"; do
+            if [ -f "$f" ]; then
+              echo "Stripping HAVE_PTHREAD_JIT_PROTECT from $f:"
+              grep -n "HAVE_PTHREAD_JIT_PROTECT" "$f" || true
+              sed -i '' '/HAVE_PTHREAD_JIT_PROTECT/d' "$f"
+            fi
+          done
+          cmake --build "$RUNNER_TEMP/unicorn/build-ios" -j
+          lipo -info "$RUNNER_TEMP/unicorn/build-ios/libunicorn.a"
+          ls -lh "$RUNNER_TEMP/unicorn/build-ios/libunicorn.a"
+
+      - name: Generate Store profile and cross-compile hermes for iOS arm64
+        run: |
+          set -euo pipefail
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          mkdir -p "$PWD/hermes-out"
+          (
+            cd third_party/hermes
+            make generate
+            ls -lh internal/storelogin/runtime/store/profile/data/*.zst
+            GOOS=ios GOARCH=arm64 CGO_ENABLED=1 \
+              CC="clang -arch arm64 -isysroot $SDK -miphoneos-version-min=13.0" \
+              CGO_LDFLAGS="-Wl,-force_load,$RUNNER_TEMP/unicorn/build-ios/libunicorn.a" \
+              go build -trimpath -o "$GITHUB_WORKSPACE/hermes-out/hermes" .
+          )
+          cat > "$RUNNER_TEMP/hermes-entitlements.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          	<key>platform-application</key>
+          	<true/>
+          	<key>com.apple.private.security.no-sandbox</key>
+          	<true/>
+          	<key>dynamic-codesigning</key>
+          	<true/>
+          	<key>com.apple.private.cs.debugger</key>
+          	<true/>
+          	<key>get-task-allow</key>
+          	<true/>
+          </dict>
+          </plist>
+          PLIST
+          ldid -S"$RUNNER_TEMP/hermes-entitlements.plist" hermes-out/hermes
+          chmod 755 hermes-out/hermes
+          file hermes-out/hermes
+          otool -L hermes-out/hermes
+          if otool -L hermes-out/hermes | grep -E '/opt/homebrew|/Users/'; then
+            echo "ERROR: unexpected host library linkage in hermes" >&2
+            exit 1
+          fi
+          nm -gU hermes-out/hermes | grep -q ' _uc_version$'
+          echo "Verified exported Unicorn symbol _uc_version for purego dlsym"
+          shasum -a 256 hermes-out/hermes | awk '{print $1}' > hermes-out/hermes.sha256
+          echo "Self-built hermes SHA-256: $(cat hermes-out/hermes.sha256)"
+          ls -lh hermes-out/hermes
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hermes-ios-arm64-selfbuilt
+          path: |
+            hermes-out/hermes
+            hermes-out/hermes.sha256
+          retention-days: 7
+          if-no-files-found: error
+
+  build:
+    needs: [exports, hermes]
+    runs-on: xcode-27
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.UPSTREAM_SHA }}
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: third_party/hermes/go.mod
+          cache: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ref-*
+          path: refs
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: hermes-ios-arm64-selfbuilt
+          path: hermes-built
+
+      - name: Install build dependencies and Swift sources
+        run: |
+          set -euo pipefail
+          mkdir -p logs
+          xcrun swiftc --version | tee logs/versions.txt
+          go version | tee -a logs/versions.txt
+          xcrun --show-sdk-path | tee -a logs/versions.txt
+          xcrun --sdk iphoneos --show-sdk-path | tee -a logs/versions.txt
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q numpy & numpy=$!
+          brew install -q ldid-procursus & ldid=$!
+          bash scripts/modern/swiftrt/fetch_sources.sh & swift=$!
+          wait $numpy; wait $ldid; wait $swift
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+
+      - name: Preserve DEVELOPER_DIR in mac_sdk.py and unpack reference symbol tables
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import subprocess, sys, tarfile
+          from pathlib import Path
+
+          # Do not let mac_sdk.py overwrite Xcode 27.1 DEVELOPER_DIR with CommandLineTools.
+          mac_sdk_path = Path('tweak/ios17/mac_sdk.py')
+          src = mac_sdk_path.read_text()
+          old = "if Path('/Library/Developer/CommandLineTools/usr/bin/swiftc').exists(): os.environ['DEVELOPER_DIR'] = '/Library/Developer/CommandLineTools'"
+          new = "if 'DEVELOPER_DIR' not in os.environ and Path('/Library/Developer/CommandLineTools/usr/bin/swiftc').exists(): os.environ['DEVELOPER_DIR'] = '/Library/Developer/CommandLineTools'"
+          assert old in src, 'expected DEVELOPER_DIR line not found in tweak/ios17/mac_sdk.py'
+          mac_sdk_path.write_text(src.replace(old, new, 1))
+
+          for v in ('17.0', '17.1', '17.2', '17.3', '18.6'):
+              dst = Path('build/ios17/ref') / v
+              dst.mkdir(parents=True, exist_ok=True)
+              archive = Path('refs') / f'ref-{v}' / 'ref.tar.xz'
+              with tarfile.open(archive, 'r:xz') as tf:
+                  tf.extractall(dst)
+              have_count = len((dst / 'have.txt').read_text().splitlines())
+              tbd_count = len(list((dst / 'tbds').glob('*.tbd')))
+              print(f'unpacked {v}: {tbd_count} tbds, {have_count} symbols')
+
+          sys.path[:0] = ['tweak/ios17', 'scripts']
+          import reference
+
+          base = Path(subprocess.check_output(['xcrun', '--show-sdk-path'], text=True).strip())
+          names = reference.every(
+              p for d in ('System/iOSSupport', 'System/Library/Frameworks', 'System/Library/SubFrameworks', 'usr/lib')
+              for p in (base / d).rglob('*.tbd') if not p.is_symlink()
+          )
+          Path('build/ios17/sdk.txt').write_text('\n'.join(sorted(names)))
+          print('Mac SDK', base.name, len(names), 'symbols')
+          PY
+
+      - name: Build iOS 17 compatibility libraries (17.0 - 17.3)
+        run: |
+          set -euo pipefail
+          for v in 17.0 17.1 17.2 17.3; do
+            echo "=== Building compat library for iOS $v ==="
+            python3 tweak/ios17/build_compat.py "$v" 2>&1 | tee "logs/compat-$v.txt"
+          done
+
+      - name: Pin self-built hermes SHA-256 and disable remote download
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, re
+          from pathlib import Path
+
+          hermes_bin = Path('hermes-built/hermes')
+          actual_sha = hashlib.sha256(hermes_bin.read_bytes()).hexdigest()
+          recorded_sha = Path('hermes-built/hermes.sha256').read_text().strip()
+          assert actual_sha == recorded_sha, f'SHA mismatch: {actual_sha} != {recorded_sha}'
+
+          main_mm = Path('tweak/patcher/main.mm')
+          text = main_mm.read_text()
+          text, n1 = re.subn(
+              r'static const char \*const kHermesURL = "[^"]*";',
+              'static const char *const kHermesURL = "";',
+              text,
+          )
+          text, n2 = re.subn(
+              r'static const char \*const kHermesSHA256 = "[0-9a-fA-F]+";',
+              f'static const char *const kHermesSHA256 = "{actual_sha}";',
+              text,
+          )
+          assert n1 == 1 and n2 == 1, f'patch counts unexpected: url={n1}, sha={n2}'
+          main_mm.write_text(text)
+          print(f'Pinned kHermesSHA256={actual_sha} and cleared kHermesURL')
+          PY
+          git diff tweak/patcher/main.mm | tee logs/hermes-pin.diff
+
+      - name: Compile 0.6.5 binaries and package iOS 17 rootless .deb
+        run: |
+          set -euo pipefail
+          bash scripts/build_decrypt_helper.sh --ios15 2>&1 | tee logs/decrypt-helper.txt
+          bash tweak/app/build_app.sh 2>&1 | tee logs/app.txt
+          python3 scripts/build_widget_memory.py 2>&1 | tee logs/widget-memory.txt
+
+          python3 - <<'PY'
+          import hashlib, io, lzma, os, plistlib, shutil, subprocess, sys, tarfile
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+
+          ROOT = Path.cwd()
+          HERE = ROOT / 'tweak'
+          OUT = ROOT / 'build/selfbuilt-0.6.5'
+          WORK = OUT / 'work'
+          shutil.rmtree(OUT, ignore_errors=True)
+          WORK.mkdir(parents=True)
+
+          sys.path[:0] = [str(HERE), str(ROOT / 'scripts')]
+          from apple_platform import target_platform
+          from ios17 import parts as ios17
+
+          TIME = 1797984000
+          PREFIX = '/var/jb'
+          JB = 'var/jb/'
+          TWEAKS = 'Library/MobileSubstrate/DynamicLibraries/'
+          PKG_VERSION = os.environ['PKG_VERSION']
+          PATCHER = [HERE / 'patcher' / n for n in ('metallib.cpp', 'fixups.cpp', 'processor.cpp', 'rewrite.cpp', 'exports.cpp', 'ipa.cpp', 'main.mm')]
+          FLAGS = ['-O2', '-Wall', '-Werror', '-Wno-missing-field-initializers', '-framework', 'Foundation', '-framework', 'Security', '-lz']
+          SDK = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+
+          def run(*cmd, env=None, cwd=None):
+              subprocess.run([str(c) for c in cmd], check=True, env=env, cwd=cwd)
+
+          def device(sources, name, *flags, entitlements=None, architectures=('arm64',), minimum=0x0f0000):
+              out = WORK / name
+              out.parent.mkdir(parents=True, exist_ok=True)
+              parts = []
+              for arch in architectures:
+                  part = out.with_name(out.name + '.' + arch)
+                  plain = ['-fno-ptrauth-objc-class-ro'] if arch == 'arm64e' else []
+                  target = f'{arch}-apple-ios{minimum >> 16}.{minimum >> 8 & 255}'
+                  compiler = 'clang++' if any(str(s).endswith(('.cpp', '.mm')) for s in sources) else 'clang'
+                  run(compiler, '-target', target, '-isysroot', SDK,
+                      '-mcpu=' + {'arm64': 'apple-a9', 'arm64e': 'apple-a12'}[arch],
+                      '-fobjc-arc', *plain, *sources, *FLAGS, *flags, '-o', part)
+                  target_platform(part, device=True, minimum=minimum)
+                  run('strip', '-x', part)
+                  parts.append(part)
+              if len(parts) > 1:
+                  run('lipo', '-create', *parts, '-output', out)
+              else:
+                  shutil.copy(parts[0], out)
+              for part in parts:
+                  part.unlink()
+              run('ldid', f'-S{entitlements or ""}', out)
+              return out
+
+          def device_go(src, name, entitlements=None):
+              out = WORK / name
+              out.parent.mkdir(parents=True, exist_ok=True)
+              env = dict(os.environ, GOOS='ios', GOARCH='arm64', CGO_ENABLED='1',
+                         CC=f'clang -arch arm64 -isysroot {SDK} -miphoneos-version-min=13.0')
+              run('go', 'build', '-trimpath', '-ldflags', '-s -w', '-o', out, src, env=env, cwd=str(src.parent))
+              run('ldid', f'-S{entitlements or ""}', out)
+              return out
+
+          with ThreadPoolExecutor() as pool:
+              f_decrypt_v5 = pool.submit(device_go, HERE / 'decrypt/encore-decrypt.go', 'encore-decrypt', HERE / 'decrypt/entitlements.plist')
+              f_patcher = pool.submit(device, PATCHER, 'encore-patch', '-std=c++17', '-DENCORE_JAILBREAK=1',
+                                      entitlements=HERE / 'patcher/entitlements.plist')
+              f_installer = pool.submit(device, [HERE / 'installer/EncoreInstaller.m'], 'EncoreInstaller.dylib',
+                                        '-dynamiclib', '-install_name', f'{PREFIX}/{TWEAKS}EncoreInstaller.dylib',
+                                        '-lsqlite3', architectures=('arm64', 'arm64e'))
+              f_launch = pool.submit(device, [HERE / 'launch/EncoreLaunch.m'], 'EncoreLaunch.dylib',
+                                     '-dynamiclib', '-install_name', f'{PREFIX}/{TWEAKS}EncoreLaunch.dylib',
+                                     architectures=('arm64', 'arm64e'))
+              f_cellular = pool.submit(device, [HERE / 'cellular/EncoreCellular.m'], 'EncoreCellular.dylib',
+                                       '-dynamiclib', '-install_name', f'{PREFIX}/{TWEAKS}EncoreCellular.dylib',
+                                       architectures=('arm64', 'arm64e'))
+              f_store = pool.submit(device, [HERE / 'store/EncoreStore.m'], 'EncoreStore.dylib',
+                                    '-dynamiclib', '-install_name', f'{PREFIX}/{TWEAKS}EncoreStore.dylib',
+                                    '-framework', 'UIKit', '-framework', 'QuartzCore',
+                                    f'-DENCORE_VERSION="{PKG_VERSION}"', architectures=('arm64', 'arm64e'))
+              decrypt_v5, patcher, installer, launch, cellular, store = (
+                  f_decrypt_v5.result(), f_patcher.result(), f_installer.result(),
+                  f_launch.result(), f_cellular.result(), f_store.result()
+              )
+
+          hermes_bin = ROOT / 'hermes-built/hermes'
+          hermes_sha = hashlib.sha256(hermes_bin.read_bytes()).hexdigest()
+          patcher_bytes = patcher.read_bytes()
+          assert hermes_sha.encode() in patcher_bytes, 'self-built hermes SHA not embedded in encore-patch'
+          assert b'repo.px86.dev' not in patcher_bytes, 'unexpected repo.px86.dev reference in encore-patch'
+
+          binaries = {
+              **ios17.programs(True),
+              'usr/bin/encore-patch': patcher,
+              'usr/libexec/encore-lite/decrypt': ROOT / 'build/ios15/19G71/decrypt/ipadecrypt-helper-arm64',
+              'usr/libexec/encore-lite/encore-decrypt': decrypt_v5,
+              'usr/libexec/encore-lite/hermes': hermes_bin,
+              'usr/libexec/encore-lite/widget-memory': ROOT / 'build/widget-memory/encore-widget-memory',
+              TWEAKS + 'EncoreInstaller.dylib': installer,
+              TWEAKS + 'EncoreLaunch.dylib': launch,
+              TWEAKS + 'EncoreStore.dylib': store,
+              TWEAKS + 'EncoreCellular.dylib': cellular,
+          }
+          texts = {
+              **ios17.texts(True),
+              TWEAKS + 'EncoreInstaller.plist': HERE / 'installer/EncoreInstaller.plist',
+              TWEAKS + 'EncoreLaunch.plist': HERE / 'launch/EncoreLaunch.plist',
+              TWEAKS + 'EncoreStore.plist': HERE / 'store/EncoreStore.plist',
+              TWEAKS + 'EncoreCellular.plist': HERE / 'cellular/EncoreCellular.plist',
+              'usr/share/doc/encore-lite/LICENSE': ROOT / 'LICENSE',
+              'usr/share/doc/encore-lite/THIRD_PARTY_NOTICES.md': ROOT / 'THIRD_PARTY_NOTICES.md',
+              'usr/share/doc/encore-lite/ipadecrypt-LICENSE': ROOT / 'third_party/ipadecrypt-helper/LICENSE',
+              'usr/share/doc/encore-lite/hermes-LICENSE': ROOT / 'third_party/hermes/LICENSE',
+              **{'usr/share/doc/encore-lite/' + p.name: p for p in sorted((ROOT / 'docs/licenses').iterdir()) if p.is_file()},
+          }
+
+          files = {k: (v.read_bytes(), 0o755) for k, v in binaries.items()}
+          files.update({k: (v.read_bytes(), 0o644) for k, v in texts.items()})
+
+          markers = (ROOT / 'shims/modern/show-jailbreak.txt').read_text().split()
+          for name in markers:
+              files['usr/lib/encore-lite/encore27/show-jailbreak/' + name] = (b'', 0o644)
+              for system in ios17.SYSTEMS:
+                  files[f'usr/lib/encore-lite/{system}/encore27/show-jailbreak/{name}'] = (b'', 0o644)
+
+          appdir = ROOT / 'build/app/EncoreLite.app'
+          for p in sorted(appdir.rglob('*')):
+              if p.is_file() and not p.name.startswith('._'):
+                  files['Applications/EncoreLite.app/' + str(p.relative_to(appdir))] = (
+                      p.read_bytes(), 0o755 if p.name == 'EncoreLite' else 0o644
+                  )
+
+          def job(label, program, **more):
+              return plistlib.dumps(dict(Label=label, ProgramArguments=program, RunAtLoad=True, UserName='root', **more))
+
+          files['Library/LaunchDaemons/dev.encore.widget-memory.plist'] = (
+              job('dev.encore.widget-memory', [PREFIX + '/usr/libexec/encore-lite/widget-memory'],
+                  KeepAlive={'SuccessfulExit': False}), 0o644
+          )
+          files['Library/LaunchDaemons/dev.encore.patch.plist'] = (
+              job('dev.encore.patch', [PREFIX + '/usr/bin/encore-patch', 'auto'],
+                  WatchPaths=['/var/containers/Bundle/Application', '/private/var/tmp/encore-choices'],
+                  StartInterval=1800, ProcessType='Interactive', EnablePressuredExit=False,
+                  StandardOutPath=PREFIX + '/var/log/encore-patch.log',
+                  StandardErrorPath=PREFIX + '/var/log/encore-patch.log',
+                  EnvironmentVariables={'PATH': '/usr/bin:/bin:/usr/sbin:/sbin'}), 0o644
+          )
+
+          data = {JB + k: v for k, v in files.items()}
+          for name, (blob, _mode) in data.items():
+              assert not name.startswith('System/'), 'read-only path: ' + name
+              if not name.endswith('/hermes'):
+                  assert b'/Users/' not in blob, f'local path leaked in {name}'
+
+          def archive(entries):
+              raw = io.BytesIO()
+              with tarfile.open(fileobj=raw, mode='w', format=tarfile.GNU_FORMAT) as tar:
+                  def add(name, content=None, mode=0o755):
+                      ti = tarfile.TarInfo('./' + name if name else './')
+                      ti.mtime, ti.uname, ti.gname, ti.mode = TIME, 'root', 'wheel', mode
+                      ti.type = tarfile.DIRTYPE if content is None else tarfile.REGTYPE
+                      ti.size = len(content or b'')
+                      tar.addfile(ti, io.BytesIO(content) if content is not None else None)
+                  for folder in sorted({'/'.join(n.split('/')[:i]) for n in entries for i in range(n.count('/') + 1)}):
+                      add(folder)
+                  for name, (content, mode) in sorted(entries.items()):
+                      add(name, content, mode)
+              return lzma.compress(raw.getvalue(), preset=9)
+
+          def fill(script_name):
+              return (
+                  (HERE / 'package' / script_name).read_text()
+                  .replace('@ARCHITECTURE@', 'iphoneos-arm64')
+                  .replace('@ROOT@', PREFIX)
+                  .replace('@FIRMWARE@', '17.0')
+                  .replace('@SYSTEMS@', 'iOS 17.0 to 17.3')
+                  .replace('@DARWIN@', '23.[0-3].*')
+                  .replace('@STATE@', '/var/root/Library/encore-lite')
+              )
+
+          installed_kb = sum(len(b) for b, _ in data.values()) // 1024
+          control = (
+              "Package: dev.px86.encore-lite\n"
+              "Name: Encore Lite\n"
+              f"Version: {PKG_VERSION}\n"
+              "Architecture: iphoneos-arm64\n"
+              "Section: Tweaks\n"
+              "Maintainer: px86 <68357832+px86-dev@users.noreply.github.com>\n"
+              "Author: px86\n"
+              "Depends: firmware (>= 17.0), firmware (<< 17.4), ellekit (>= 1.2), ai.akemi.appsyncunified | xyz.cypwn.appsyncunified | net.angelxwind.appsyncunified | com.dao.appsyncunified, ldid, launchctl\n"
+              "Conflicts: dev.px86.encore-lite17\n"
+              "Replaces: dev.px86.encore-lite17\n"
+              "Description: Run App Store apps that need a newer iOS, up to iOS 27 (self-built iOS 17 rootless + bundled self-built hermes).\n"
+              f" Built from audited px86-dev/Encore-Lite {os.environ['UPSTREAM_SHA'][:7]} with self-compiled hermes + Unicorn {os.environ['UNICORN_TAG']}.\n"
+              " Zero precompiled binaries from repo.px86.dev.\n"
+              f"Installed-Size: {installed_kb}\n"
+          )
+
+          md5sums = ''.join(f'{hashlib.md5(b).hexdigest()}  {n}\n' for n, (b, _) in sorted(data.items()))
+          meta = {
+              'control': (control.encode(), 0o644),
+              'md5sums': (md5sums.encode(), 0o644),
+          }
+          for script in ('preinst', 'postinst', 'prerm', 'postrm'):
+              meta[script] = (fill(script).encode(), 0o755)
+
+          deb_name = f'dev.px86.encore-lite_{PKG_VERSION}_iphoneos-arm64.deb'
+          deb_path = OUT / deb_name
+          deb = b'!<arch>\n'
+          for name, blob in (('debian-binary', b'2.0\n'), ('control.tar.xz', archive(meta)), ('data.tar.xz', archive(data))):
+              deb += f'{name:<16}{TIME:<12}{0:<6}{0:<6}{"100644":<8}{len(blob):<10}`\n'.encode() + blob + b'\n' * (len(blob) % 2)
+          deb_path.write_bytes(deb)
+
+          deb_sha = hashlib.sha256(deb).hexdigest()
+          shutil.copy(hermes_bin, OUT / 'hermes')
+          (OUT / 'SHA256SUMS.txt').write_text(f'{deb_sha}  {deb_name}\n{hermes_sha}  hermes\n')
+          print(f'Built {deb_path}: {len(data)} files, {len(deb) / 1e6:.2f} MB')
+          print((OUT / 'SHA256SUMS.txt').read_text())
+          PY
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: encore-lite-0.6.5-ios17-rootless-selfbuilt
+          path: |
+            logs
+            build/selfbuilt-0.6.5/*.deb
+            build/selfbuilt-0.6.5/hermes
+            build/selfbuilt-0.6.5/SHA256SUMS.txt
+          retention-days: 14
+          if-no-files-found: warn
