@@ -2,9 +2,16 @@ name: Build Encore Lite 0.6.5 Self-Built (iOS 17 Rootless + Hermes)
 
 on:
   workflow_dispatch:
+    inputs:
+      reuse_run_id:
+        description: 'Optional earlier run ID to reuse already-built hermes and ref-* artifacts from'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
+  actions: read
 
 env:
   UPSTREAM_REPO: px86-dev/Encore-Lite
@@ -17,7 +24,8 @@ env:
 
 jobs:
   exports:
-    runs-on: macos-26
+    if: ${{ inputs.reuse_run_id == '' }}
+    runs-on: macos-15
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -92,6 +100,7 @@ jobs:
           if-no-files-found: error
 
   hermes:
+    if: ${{ inputs.reuse_run_id == '' }}
     runs-on: xcode-27
     timeout-minutes: 45
     env:
@@ -199,8 +208,9 @@ jobs:
 
   build:
     needs: [exports, hermes]
+    if: ${{ !failure() && !cancelled() }}
     runs-on: xcode-27
-    timeout-minutes: 45
+    timeout-minutes: 55
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
     steps:
@@ -216,14 +226,36 @@ jobs:
           cache: false
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ inputs.reuse_run_id == '' }}
         with:
           pattern: ref-*
           path: refs
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ inputs.reuse_run_id == '' }}
         with:
           name: hermes-ios-arm64-selfbuilt
           path: hermes-built
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ inputs.reuse_run_id != '' }}
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.reuse_run_id }}
+          path: reused
+
+      - name: Arrange reused artifacts
+        if: ${{ inputs.reuse_run_id != '' }}
+        run: |
+          set -euo pipefail
+          mkdir -p refs hermes-built
+          for d in reused/ref-*; do
+            [ -d "$d" ] && mv "$d" refs/
+          done
+          cp -f reused/hermes-ios-arm64-selfbuilt/hermes hermes-built/hermes
+          cp -f reused/hermes-ios-arm64-selfbuilt/hermes.sha256 hermes-built/hermes.sha256
+          chmod 755 hermes-built/hermes
+          ls -la refs hermes-built
 
       - name: Install build dependencies and Swift sources
         run: |
@@ -239,6 +271,62 @@ jobs:
           bash scripts/modern/swiftrt/fetch_sources.sh & swift=$!
           wait $numpy; wait $ldid; wait $swift
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+
+      - name: Extract any missing IPSW reference tables locally
+        run: |
+          set -euo pipefail
+          missing=()
+          for v in 17.0 17.1 17.2 17.3 18.6; do
+            if [ ! -f "refs/ref-$v/ref.tar.xz" ]; then
+              missing+=("$v")
+            fi
+          done
+          if [ "${#missing[@]}" -eq 0 ]; then
+            echo "All 5 ref-* archives already present."
+            exit 0
+          fi
+          echo "Missing ref archives: ${missing[*]} -> extracting on this runner..."
+          brew install -q ipsw
+          ipsw version
+          for v in "${missing[@]}"; do
+            case "$v" in
+              17.0) build=21A329; url="https://updates.cdn-apple.com/2023FallFCS/fullrestores/042-49425/B01AA143-8F56-4227-B220-2866C44FECC8/iPhone14,4_17.0_21A329_Restore.ipsw" ;;
+              17.1) build=21B101; url="https://updates.cdn-apple.com/2023FallFCS/fullrestores/052-09618/C33D9190-5E7D-470C-ACEE-A740DBDD3DC6/iPhone14,4_17.1.2_21B101_Restore.ipsw" ;;
+              17.2) build=21C62;  url="https://updates.cdn-apple.com/2023FallFCS/fullrestores/042-36595/32BFE2E4-CE7B-48EC-8ABC-2A3B7BB5C119/iPhone14,4_17.2_21C62_Restore.ipsw" ;;
+              17.3) build=21D50;  url="https://updates.cdn-apple.com/2024WinterFCS/fullrestores/042-81094/C8A89460-67A8-45E9-96D6-4B08B21C976B/iPhone14,4_17.3_21D50_Restore.ipsw" ;;
+              18.6) build=22G86;  url="https://updates.cdn-apple.com/2025SummerFCS/fullrestores/082-99707/079C0720-F656-426A-A384-C6F3262A1324/iPhone14,4_18.6_22G86_Restore.ipsw" ;;
+            esac
+            rm -rf "$RUNNER_TEMP/fw-$v" "$RUNNER_TEMP/ref-out-$v"
+            mkdir -p "$RUNNER_TEMP/fw-$v" "refs/ref-$v"
+            ipsw --no-color extract --dyld --dyld-arch arm64e --remote "$url" -o "$RUNNER_TEMP/fw-$v"
+            cache="$(find "$RUNNER_TEMP/fw-$v" -path "*${build}*" -name dyld_shared_cache_arm64e | head -n 1)"
+            [ -n "$cache" ]
+            python3 - "$cache" "$RUNNER_TEMP/ref-out-$v" <<'PY'
+          import sys
+          from pathlib import Path
+
+          cache = Path(sys.argv[1])
+          out = Path(sys.argv[2])
+          tbds = out / 'tbds'
+          tbds.mkdir(parents=True, exist_ok=True)
+          sys.path[:0] = ['tweak/ios17', 'scripts']
+          import build_ios16_tbds as stubs
+          import reference
+
+          stubs.OUT, stubs.wanted = tbds, reference.public
+          sys.argv = ['x', '--cache', str(cache)]
+          stubs.main()
+          images = sorted(stubs.dsc.Cache(str(cache)).by_path)
+          (tbds / '_cache_images.txt').write_text('\n'.join(images) + '\n')
+          have = reference.every(tbds.glob('*.tbd'))
+          assert len(have) > 1_000_000 and '_OBJC_CLASS_$_UIView' in have, 'incomplete symbol list'
+          (out / 'have.txt').write_text('\n'.join(sorted(have)))
+          print('images:', len(images), 'exported symbols:', len(have))
+          PY
+            tar -cJf "refs/ref-$v/ref.tar.xz" -C "$RUNNER_TEMP/ref-out-$v" tbds have.txt
+            ls -lh "refs/ref-$v/ref.tar.xz"
+            rm -rf "$RUNNER_TEMP/fw-$v" "$RUNNER_TEMP/ref-out-$v"
+          done
 
       - name: Preserve DEVELOPER_DIR in mac_sdk.py and unpack reference symbol tables
         run: |
